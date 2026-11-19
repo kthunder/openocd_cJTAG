@@ -89,6 +89,7 @@ patches
 .settings
 
 # VSCode stuff
+!.vscode/tasks.json
 .vscode
 
 # Emacs temp files
