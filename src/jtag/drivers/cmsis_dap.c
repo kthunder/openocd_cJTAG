@@ -86,10 +86,16 @@ static int cmsis_dap_backend = -1;
 static bool swd_mode;
 static bool cmsis_dap_quirk_mode;  /* enable expensive workarounds */
 
+/* cJTAG activation mode, passed as the second byte of vendor command 0x9F. */
+#define CJTAG_ACT_SHORT     1
+#define CJTAG_ACT_STANDARD  2
+
 /* Deferred vendor settings.  The interface script runs before 'init', so the
  * "open-dap" commands only record the request here; the vendor commands are
  * sent from cmsis_dap_init() once the adapter is open. */
 static bool open_dap_want_cjtag;
+/* Default to standard activation, which matches the previous behaviour. */
+static uint8_t open_dap_cjtag_act = CJTAG_ACT_STANDARD;
 static bool open_dap_want_rvswd;
 static uint32_t open_dap_ref_mv;
 
@@ -1336,6 +1342,26 @@ static int cmsis_dap_swd_open(void)
 	return ERROR_OK;
 }
 
+/* Ask the adapter firmware to switch the target TAP to cJTAG mode.
+ * The firmware expects the activation mode in the second byte:
+ * 1 = short activation, 2 = standard activation.
+ */
+static int cmsis_dap_cjtag_activate(void)
+{
+	uint8_t *command = cmsis_dap_handle->command;
+
+	command[0] = 0x9F;
+	command[1] = open_dap_cjtag_act;
+
+	int retval = cmsis_dap_xfer(cmsis_dap_handle, 2);
+	if (retval != ERROR_OK || cmsis_dap_handle->response[1] != DAP_OK) {
+		LOG_ERROR("CMSIS-DAP: enable cjtag failed.");
+		return ERROR_JTAG_DEVICE_ERROR;
+	}
+
+	return ERROR_OK;
+}
+
 static int cmsis_dap_init(void)
 {
 	uint8_t *data;
@@ -1498,13 +1524,12 @@ static int cmsis_dap_init(void)
 	}
 
 	if (open_dap_want_cjtag) {
-		uint8_t *command = cmsis_dap_handle->command;
-		command[0] = 0x9F;
-		command[1] = 1;
-		retval = cmsis_dap_xfer(cmsis_dap_handle, 2);
-		if (retval != ERROR_OK || cmsis_dap_handle->response[1] != DAP_OK)
+		retval = cmsis_dap_cjtag_activate();
+		if (retval != ERROR_OK)
 			goto init_err;
-		LOG_INFO("CMSIS-DAP: enable cjtag");
+		tap_set_state(TAP_IDLE);
+		LOG_INFO("CMSIS-DAP: enable cjtag (%s activation)",
+			open_dap_cjtag_act == CJTAG_ACT_SHORT ? "short" : "standard");
 	}
 
 	/* The two modes are mutually exclusive: cJTAG still talks to a TAP (over
@@ -1588,6 +1613,13 @@ static int cmsis_dap_execute_tlr_reset(struct jtag_command *cmd)
 	int retval = cmsis_dap_cmd_dap_swj_sequence(8, &seq);
 	if (retval == ERROR_OK)
 		tap_set_state(TAP_RESET);
+
+	/* Only standard activation loses the cJTAG mode on a TAP reset and needs
+	 * the escape sequence to be replayed; short activation keeps it. */
+	if (open_dap_want_cjtag && open_dap_cjtag_act == CJTAG_ACT_STANDARD) {
+		retval = cmsis_dap_cjtag_activate();
+		tap_set_state(TAP_IDLE);
+	}
 	return retval;
 }
 
@@ -2327,6 +2359,20 @@ COMMAND_HANDLER(cmsis_dap_handle_quirk_command)
 /* Only record the request: it is sent by cmsis_dap_init(). */
 COMMAND_HANDLER(cmsis_dap_handle_cjtag_command)
 {
+	if (CMD_ARGC > 1)
+		return ERROR_COMMAND_SYNTAX_ERROR;
+
+	if (CMD_ARGC == 1) {
+		if (strcmp(CMD_ARGV[0], "short") == 0) {
+			open_dap_cjtag_act = CJTAG_ACT_SHORT;
+		} else if (strcmp(CMD_ARGV[0], "standard") == 0) {
+			open_dap_cjtag_act = CJTAG_ACT_STANDARD;
+		} else {
+			command_print(CMD, "invalid argument %s to cmsis-dap cjtag", CMD_ARGV[0]);
+			return ERROR_COMMAND_ARGUMENT_INVALID;
+		}
+	}
+
 	open_dap_want_cjtag = true;
 	return ERROR_OK;
 }
@@ -2407,7 +2453,7 @@ static const struct command_registration cmsis_dap_subcommand_handlers[] = {
 		.handler = &cmsis_dap_handle_cjtag_command,
 		.mode = COMMAND_ANY,
 		.help = "put the target TAP in IEEE 1149.7 (cJTAG) mode",
-		.usage = "",
+		.usage = "[short|standard]",
 	},
 	{
 		.name = "vref",
