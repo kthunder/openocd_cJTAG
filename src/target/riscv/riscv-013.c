@@ -457,6 +457,11 @@ static void reset_learned_delays(struct target *target)
 	RISCV013_INFO(info);
 	assert(info);
 	memset(&info->learned_delays, 0, sizeof(info->learned_delays));
+	/* DTMCS.idle is the minimum number of Run-Test/Idle cycles the DTM asks
+	 * for after each DMI scan. Start from that value instead of zero, so
+	 * compliant targets don't have to be discovered one "busy" response at
+	 * a time. Busy retries still bump this further if the hint is too low. */
+	info->learned_delays.base_delay = info->dtmcs_idle;
 }
 
 static void decrement_reset_delays_counter(struct target *target, size_t finished_scans)
@@ -2022,6 +2027,11 @@ static int examine(struct target *target)
 	info->abits = get_field(dtmcontrol, DTM_DTMCS_ABITS);
 	info->dtmcs_idle = get_field(dtmcontrol, DTM_DTMCS_IDLE);
 
+	/* Apply the DTM's idle hint right away: the next DMI scan (inside
+	 * check_dbgbase_exists()) already depends on it. */
+	riscv_scan_set_delay(&info->learned_delays, RISCV_DELAY_BASE,
+			info->dtmcs_idle);
+
 	if (info->abits > RISCV013_DTMCS_ABITS_MAX) {
 		/* Max. address width given by the debug specification is exceeded */
 		LOG_TARGET_ERROR(target, "The target's debug bus (DMI) address width exceeds "
@@ -2271,6 +2281,7 @@ static COMMAND_HELPER(riscv013_print_info, struct target *target)
 
 	/* Lower level description. */
 	riscv_print_info_line(CMD, "dm", "abits", info->abits);
+	riscv_print_info_line(CMD, "dm", "idle", info->dtmcs_idle);
 	riscv_print_info_line(CMD, "dm", "progbufsize", info->progbufsize);
 	riscv_print_info_line(CMD, "dm", "sbversion", get_field(info->sbcs, DM_SBCS_SBVERSION));
 	riscv_print_info_line(CMD, "dm", "sbasize", get_field(info->sbcs, DM_SBCS_SBASIZE));
@@ -2897,6 +2908,7 @@ static int init_target(struct command_context *cmd_ctx,
 	riscv013_info_t *info = get_info(target);
 
 	info->progbufsize = -1;
+	info->dtmcs_idle = 0;
 	reset_learned_delays(target);
 
 	info->ac_not_supported_cache = ac_cache_construct();
